@@ -6,6 +6,10 @@ compatibility_date = "2024-11-01"
 binding = "IMAGES"
 id = "1d3f439fd1e14b34bc2cd8c93b2c934c"
 
+[vars]
+# Max Gemini image calls per day (resets midnight Sydney time). Pro-model calls cost more each.
+DAILY_IMAGE_LIMIT = "50"
+
 # Secrets (set via Cloudflare dashboard, never here):
 #   MCP_AUTH_TOKEN  — random token, used as URL path segment for auth
 #   GEMINI_API_KEY  — Google AI Studio key for Gemini 2.5 Flash Image

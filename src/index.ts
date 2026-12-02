@@ -2,6 +2,7 @@ export interface Env {
   MCP_AUTH_TOKEN: string;
   GEMINI_API_KEY: string;
   IMAGES: KVNamespace;
+  DAILY_IMAGE_LIMIT?: string;
 }
 
 const IMAGE_TTL_SECONDS = 86400;
@@ -471,7 +472,44 @@ interface GenerationParams {
 // generationConfig.imageConfig.aspectRatio. Appending "(aspect ratio 16:9)" to the prompt text
 // instead - as this server used to - makes the ratio a suggestion the model is free to ignore,
 // which is why 16:9 requests kept coming back square.
+// Spending guard: every billed Gemini call goes through callGeminiApi, which refuses once the
+// day's count reaches DAILY_IMAGE_LIMIT (wrangler.toml, default 50). The day resets at midnight
+// Sydney time. KV is eventually consistent, so simultaneous calls can overshoot by a few.
+const DEFAULT_DAILY_IMAGE_LIMIT = 50;
+const LIMIT_TIMEZONE = "Australia/Sydney";
+
+function dailyLimit(env: Env): number {
+  const n = Number(env.DAILY_IMAGE_LIMIT);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_DAILY_IMAGE_LIMIT;
+}
+
+function usageKey(): string {
+  const day = new Intl.DateTimeFormat("en-CA", { timeZone: LIMIT_TIMEZONE }).format(new Date());
+  return `usage:${day}`;
+}
+
+async function usedToday(env: Env): Promise<number> {
+  return Number(await env.IMAGES.get(usageKey())) || 0;
+}
+
+async function checkDailyLimit(env: Env) {
+  const limit = dailyLimit(env);
+  const used = await usedToday(env);
+  if (used >= limit) {
+    throw new Error(
+      `Daily image limit reached (${used}/${limit} today). It resets at midnight Sydney time. ` +
+        `To change it, edit DAILY_IMAGE_LIMIT in wrangler.toml in the GitHub fork.`
+    );
+  }
+}
+
+async function recordImageCall(env: Env) {
+  const used = await usedToday(env);
+  await env.IMAGES.put(usageKey(), String(used + 1), { expirationTtl: 3 * 86400 });
+}
+
 async function callGeminiApi(env: Env, contents: any[], params: GenerationParams) {
+  await checkDailyLimit(env);
   // No `model` in params must resolve to the same normal model this server always used, so a
   // caller unaware of the pro option sees no change in behaviour or cost.
   const modelKey = params.model ?? DEFAULT_MODEL;
@@ -512,6 +550,9 @@ async function callGeminiApi(env: Env, contents: any[], params: GenerationParams
       data: p.inlineData.data,
       mimeType: p.inlineData.mimeType || "image/png",
     }));
+
+  // Gemini bills the call once it succeeds, even if no image comes back.
+  await recordImageCall(env);
 
   if (images.length === 0) {
     throw new Error("Gemini returned no image data. Full response: " + JSON.stringify(data));
