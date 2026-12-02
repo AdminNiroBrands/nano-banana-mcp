@@ -383,8 +383,41 @@ const TOOL_DEFINITION = {
           "the response will note that the resolution was dropped. Defaults to '1k'. '4k' costs " +
           "more than '1k'/'2k' (~$0.24 vs ~$0.134 per image).",
       },
+      references: {
+        type: "array",
+        maxItems: 8,
+        items: { type: "string" },
+        description:
+          "Optional reference images sent to Gemini alongside the prompt, so it can match real " +
+          "artwork: a logo, brand colours, a flat packaging layout, an inspiration photo. Each entry " +
+          "is an 8-character id (from upload_reference or a previous result) or a public HTTPS URL. " +
+          "Up to 8. Refer to them in the prompt (e.g. 'the first reference is the exact front artwork').",
+      },
     },
     required: ["prompt"],
+  },
+};
+
+const UPLOAD_TOOL_DEFINITION = {
+  name: "upload_reference",
+  description:
+    "Upload an image (base64) so it can be used as a reference in generate_image or as the source " +
+    "for edit_image. Returns an 8-character id and a private URL, valid for 24 hours. Use this for " +
+    "brand artwork, logos, flat packaging layouts or inspiration images the model should match.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      data: {
+        type: "string",
+        description: "The image as base64 (a data: URL prefix is also accepted).",
+      },
+      mime_type: {
+        type: "string",
+        enum: ["image/png", "image/jpeg", "image/webp"],
+        description: "Image type. Defaults to image/png, or is read from a data: URL prefix.",
+      },
+    },
+    required: ["data"],
   },
 };
 
@@ -564,8 +597,17 @@ async function callGeminiApi(env: Env, contents: any[], params: GenerationParams
 // One call produces one variation. Multiple variations are separate sequential calls (see the
 // generate_image handler) rather than one call asking the model for N images, which it answers
 // inconsistently.
-async function callGemini(env: Env, prompt: string, params: GenerationParams) {
-  return callGeminiApi(env, [{ role: "user", parts: [{ text: prompt }] }], params);
+async function callGemini(
+  env: Env,
+  prompt: string,
+  params: GenerationParams,
+  references: Array<{ data: string; mimeType: string }> = []
+) {
+  const parts: any[] = references.map((r) => ({
+    inline_data: { mime_type: r.mimeType, data: r.data },
+  }));
+  parts.push({ text: prompt });
+  return callGeminiApi(env, [{ role: "user", parts }], params);
 }
 
 async function callGeminiEdit(
@@ -665,7 +707,9 @@ async function handleRpc(
       });
 
     case "tools/list":
-      return jsonRpcResult(req.id, { tools: [TOOL_DEFINITION, EDIT_TOOL_DEFINITION] });
+      return jsonRpcResult(req.id, {
+        tools: [TOOL_DEFINITION, EDIT_TOOL_DEFINITION, UPLOAD_TOOL_DEFINITION],
+      });
 
     case "tools/call": {
       const { name, arguments: args } = req.params ?? {};
@@ -695,6 +739,23 @@ async function handleRpc(
         const resolutionDropped =
           args?.resolution !== undefined && args?.resolution !== null && model.value !== "pro";
 
+        const refInput = args?.references;
+        if (refInput !== undefined && refInput !== null && !Array.isArray(refInput)) {
+          return toolError(req.id, "'references' must be an array of ids or https URLs.");
+        }
+        if (Array.isArray(refInput) && refInput.length > 8) {
+          return toolError(req.id, "'references' takes at most 8 images.");
+        }
+        const references: Array<{ data: string; mimeType: string }> = [];
+        for (const ref of (refInput ?? []) as unknown[]) {
+          if (typeof ref !== "string") {
+            return toolError(req.id, "Each reference must be a string id or https URL.");
+          }
+          const resolved = await resolveSourceImage(env, ref);
+          if ("error" in resolved) return toolError(req.id, `reference ${ref}: ${resolved.error}`);
+          references.push(resolved);
+        }
+
         // A caller who didn't pick a seed still gets one, so the result stays reproducible.
         const baseSeed = seed.value ?? randomSeed();
 
@@ -714,7 +775,7 @@ async function handleRpc(
 
           let images: Array<{ type: string; data: string; mimeType: string }>;
           try {
-            images = await callGemini(env, prompt, params);
+            images = await callGemini(env, prompt, params, references);
           } catch (err: any) {
             failure = { variant: i + 1, message: err.message || String(err) };
             break;
@@ -760,6 +821,35 @@ async function handleRpc(
           });
         }
         return jsonRpcResult(req.id, { content, isError: false });
+      }
+
+      if (name === "upload_reference") {
+        let data = args?.data;
+        if (!data || typeof data !== "string") {
+          return toolError(req.id, "Missing required 'data' argument (base64 image).");
+        }
+        let mimeType: string = typeof args?.mime_type === "string" ? args.mime_type : "image/png";
+        const dataUrl = /^data:(image\/(?:png|jpeg|webp));base64,/i.exec(data);
+        if (dataUrl) {
+          mimeType = dataUrl[1].toLowerCase();
+          data = data.slice(dataUrl[0].length);
+        }
+        data = data.replace(/\s+/g, "");
+        if (!["image/png", "image/jpeg", "image/webp"].includes(mimeType)) {
+          return toolError(req.id, "mime_type must be image/png, image/jpeg or image/webp.");
+        }
+        if (!/^[A-Za-z0-9+/]+=*$/.test(data)) {
+          return toolError(req.id, "'data' is not valid base64.");
+        }
+        if (base64ByteLength(data) > MAX_IMAGE_BYTES) {
+          return toolError(req.id, `image exceeds the ${MAX_IMAGE_BYTES} byte size limit`);
+        }
+        const url = await storeImage(env, { data, mimeType }, ctx);
+        const id = url.split("/").pop();
+        return jsonRpcResult(req.id, {
+          content: [{ type: "text", text: `${url}\nid ${id} · ${mimeType} · valid 24h` }],
+          isError: false,
+        });
       }
 
       if (name === "edit_image") {
