@@ -796,6 +796,13 @@ async function handleRpc(
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+
+    // No OAuth here: answer discovery probes and the bare root with 404,
+    // so clients (e.g. Claude's connector check) don't think sign-in is required.
+    if (url.pathname === "/" || url.pathname.startsWith("/.well-known/")) {
+      return new Response("Not found", { status: 404 });
+    }
+
     // Expect path: /<MCP_AUTH_TOKEN>/mcp or /<MCP_AUTH_TOKEN>/img/<id>
     const parts = url.pathname.split("/").filter(Boolean);
     const token = parts[0];
